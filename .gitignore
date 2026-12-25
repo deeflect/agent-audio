@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+build/
+*.log
+*.wav
+*.dmg
+*.zip
+*.tar.gz

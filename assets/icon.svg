@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E2330"/>
+      <stop offset="100%" stop-color="#0F1218"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+    <linearGradient id="slash" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="clip-live">
+      <polygon points="0,0 1024,0 0,1024"/>
+    </clipPath>
+    <clipPath id="clip-muted">
+      <polygon points="1024,0 1024,1024 0,1024"/>
+    </clipPath>
+  </defs>
+
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)" filter="url(#shadow)"/>
+  <rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="url(#rim)" stroke-width="4"/>
+
+  <g clip-path="url(#clip-live)">
+    <rect x="272" y="424" width="60" height="176" rx="30" fill="#F8FAFC"/>
+    <rect x="377" y="332" width="60" height="360" rx="30" fill="#F8FAFC"/>
+    <rect x="482" y="268" width="60" height="488" rx="30" fill="#F8FAFC"/>
+    <rect x="587" y="352" width="60" height="320" rx="30" fill="#F8FAFC"/>
+    <rect x="692" y="432" width="60" height="160" rx="30" fill="#F8FAFC"/>
+  </g>
+  <g clip-path="url(#clip-muted)">
+    <rect x="272" y="424" width="60" height="176" rx="30" fill="#475569"/>
+    <rect x="377" y="332" width="60" height="360" rx="30" fill="#475569"/>
+    <rect x="482" y="268" width="60" height="488" rx="30" fill="#475569"/>
+    <rect x="587" y="352" width="60" height="320" rx="30" fill="#475569"/>
+    <rect x="692" y="432" width="60" height="160" rx="30" fill="#475569"/>
+  </g>
+
+  <line x1="274" y1="750" x2="750" y2="274" stroke="#131720" stroke-width="64" stroke-linecap="round"/>
+  <line x1="274" y1="750" x2="750" y2="274" stroke="url(#slash)" stroke-width="34" stroke-linecap="round"/>
+</svg>

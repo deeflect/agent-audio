@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: ./test.sh
+
+      - name: Build universal AgentAudio.app
+        run: ./build.sh --no-install
+
+      - name: Verify app bundle & universal binary
+        run: |
+          lipo -info dist/AgentAudio.app/Contents/MacOS/agent-audio
+          codesign --verify --deep --strict dist/AgentAudio.app
+          dist/AgentAudio.app/Contents/MacOS/agent-audio version

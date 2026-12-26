@@ -2,6 +2,7 @@ import AgentAudioCore
 import CoreAudio
 import Darwin
 import Foundation
+import os
 
 private struct TapHandle {
     let tapID: AudioObjectID
@@ -16,9 +17,25 @@ final class AgentAudioDaemon {
     let paths: AgentAudioPaths
     var onStatusChange: ((DaemonStatus) -> Void)?
 
+    private static let maxConcurrentClients = 16
+
+    private struct ClientGateState {
+        var started = false
+        var shuttingDown = false
+        var activeClients = 0
+    }
+
+    private enum RecordingState {
+        case idle
+        case recording(generation: UInt64)
+        case stopping(generation: UInt64)
+    }
+
     private let queue = DispatchQueue(label: "com.deeflect.agent-audio.main")
     private let socketQueue = DispatchQueue(label: "com.deeflect.agent-audio.socket")
     private let clientQueue = DispatchQueue(label: "com.deeflect.agent-audio.clients", attributes: .concurrent)
+    private let clientGate = OSAllocatedUnfairLock(initialState: ClientGateState())
+    private let clientGroup = DispatchGroup()
 
     private let inspector = ProcessInspector()
     private let recorder = AudioRecorder()
@@ -33,12 +50,13 @@ final class AgentAudioDaemon {
     private var lastWatchedPersistent: [AudioClientInfo] = []
     private var lastError: String?
     private var lastNotifiedStatus: DaemonStatus?
+    private var recordingState: RecordingState = .idle
+    private var isShuttingDownOnQueue = false
 
     private var watchdogTimer: DispatchSourceTimer?
     private var recordAutoStopTimer: DispatchSourceTimer?
     private var acceptSource: DispatchSourceRead?
     private var lockFD: Int32 = -1
-    private var started = false
 
     init(paths: AgentAudioPaths = AgentAudioPaths()) {
         self.paths = paths
@@ -63,14 +81,40 @@ final class AgentAudioDaemon {
             return false
         }
 
+        clientGate.withLock { state in
+            state.shuttingDown = false
+        }
+        queue.sync {
+            self.isShuttingDownOnQueue = false
+            self.recordingState = .idle
+        }
+
         installProcessListListener()
         guard startControlSocket() else {
-            removeAllListeners()
+            clientGate.withLock { state in
+                state.started = false
+                state.shuttingDown = true
+            }
+            queue.sync {
+                self.isShuttingDownOnQueue = true
+                self.removeAllListeners()
+                if let tap = self.activeTap {
+                    self.teardownTap(tap)
+                    self.activeTap = nil
+                }
+                self.tappedObjectIDs.removeAll()
+            }
             releaseLock()
             return false
         }
-        started = true
-        startWatchdogTimer()
+        clientGate.withLock { state in
+            state.started = true
+        }
+        queue.sync {
+            if !self.isShuttingDownOnQueue {
+                self.startWatchdogTimer()
+            }
+        }
 
         queue.async { [weak self] in
             self?.syncTap(reason: "startup")
@@ -80,8 +124,13 @@ final class AgentAudioDaemon {
     }
 
     func shutdown() {
-        guard started else { return }
-        started = false
+        let canShutdown = clientGate.withLock { state -> Bool in
+            guard state.started, !state.shuttingDown else { return false }
+            state.shuttingDown = true
+            state.started = false
+            return true
+        }
+        guard canShutdown else { return }
 
         // Stop accepting new control connections cleanly without EBADF spinning.
         socketQueue.sync {
@@ -92,13 +141,27 @@ final class AgentAudioDaemon {
         }
         unlink(paths.socketPath)
 
-        var shouldStopRecorder = false
+        // Prevent queued handlers, listeners, or timers from starting recordings or recreating taps.
         queue.sync {
+            self.isShuttingDownOnQueue = true
             watchdogTimer?.cancel()
             watchdogTimer = nil
             recordAutoStopTimer?.cancel()
             recordAutoStopTimer = nil
-            shouldStopRecorder = recorder.isRecording
+        }
+
+        // Wait briefly for in-flight control-socket handlers and auto-stop drains to finish
+        // before tearing down the tap and releasing the single-instance lock.
+        if clientGroup.wait(timeout: .now() + .seconds(3)) == .timedOut {
+            log("shutdown: timed out waiting for in-flight client handlers to drain")
+        }
+
+        var generationToStop: UInt64?
+        queue.sync {
+            if case .recording(let gen) = recordingState {
+                recordingState = .stopping(generation: gen)
+                generationToStop = gen
+            }
             removeAllListeners()
             if let tap = activeTap {
                 teardownTap(tap)
@@ -107,8 +170,13 @@ final class AgentAudioDaemon {
             tappedObjectIDs.removeAll()
         }
 
-        if shouldStopRecorder {
-            _ = recorder.stop()
+        if let gen = generationToStop {
+            _ = recorder.stop(expectedGeneration: gen)
+            queue.sync {
+                if case .stopping(let stoppingGen) = recordingState, stoppingGen == gen {
+                    recordingState = .idle
+                }
+            }
         }
         releaseLock()
         log("agent-audio daemon stopped")
@@ -125,6 +193,13 @@ final class AgentAudioDaemon {
 
     func setPaused(_ paused: Bool) -> Result<Bool, Error> {
         queue.sync {
+            guard !self.isShuttingDownOnQueue else {
+                return .failure(NSError(
+                    domain: "AgentAudio.Daemon",
+                    code: Int(ECANCELED),
+                    userInfo: [NSLocalizedDescriptionKey: "Daemon is shutting down"]
+                ))
+            }
             do {
                 try paths.ensurePrivateStateDir()
                 if paused {
@@ -142,6 +217,9 @@ final class AgentAudioDaemon {
 
     func probePermission() -> SimpleResponse {
         queue.sync {
+            guard !self.isShuttingDownOnQueue else {
+                return SimpleResponse(ok: false, error: "Daemon is shutting down")
+            }
             var myPID = getpid()
             var myObj: AudioObjectID = kAudioObjectUnknown
             var outSize = UInt32(MemoryLayout<AudioObjectID>.size)
@@ -343,6 +421,7 @@ final class AgentAudioDaemon {
     // MARK: - CoreAudio Tap Sync
 
     private func syncTap(reason: String, forceRecreate: Bool = false) {
+        guard !isShuttingDownOnQueue else { return }
         let paused = isPaused
         let extra = inspector.loadExtraPatterns(from: paths.patternsFileURL)
         let targetPIDs = pruneDeadExplicitPIDsLocked()
@@ -705,12 +784,48 @@ final class AgentAudioDaemon {
                     if errno == EINTR { continue }
                     break
                 }
+
+                enum AcceptDecision {
+                    case accepted
+                    case overloaded
+                    case shuttingDown
+                }
+                let decision: AcceptDecision = self.clientGate.withLock { state in
+                    if state.shuttingDown {
+                        return .shuttingDown
+                    }
+                    if state.activeClients >= Self.maxConcurrentClients {
+                        return .overloaded
+                    }
+                    state.activeClients += 1
+                    self.clientGroup.enter()
+                    return .accepted
+                }
+
+                guard case .accepted = decision else {
+                    var noSigPipe: Int32 = 1
+                    _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    let errText = decision == .shuttingDown
+                        ? "Daemon is shutting down"
+                        : "Too many concurrent control connections"
+                    let payload = Data("{\"error\":\"\(errText)\",\"ok\":false}\n".utf8)
+                    _ = payload.withUnsafeBytes { raw in
+                        raw.baseAddress.map { Darwin.send(clientFD, $0, raw.count, MSG_DONTWAIT) }
+                    }
+                    close(clientFD)
+                    continue
+                }
+
                 let cFlags = fcntl(clientFD, F_GETFL, 0)
                 if cFlags >= 0 {
                     _ = fcntl(clientFD, F_SETFL, cFlags & ~O_NONBLOCK)
                 }
                 SocketIO.configureTimeouts(fd: clientFD, seconds: 5)
                 self.clientQueue.async {
+                    defer {
+                        self.clientGate.withLock { $0.activeClients -= 1 }
+                        self.clientGroup.leave()
+                    }
                     self.handleClient(fd: clientFD)
                 }
             }
@@ -732,13 +847,30 @@ final class AgentAudioDaemon {
             guard let self else { return }
             self.recordAutoStopTimer?.cancel()
             self.recordAutoStopTimer = nil
-            if self.recorder.isRecording {
-                self.log("record auto-stop triggered after \(clamped)s (gen=\(generation))")
-                DispatchQueue.global(qos: .utility).async {
-                    if self.recorder.stop(expectedGeneration: generation) != nil {
-                        self.queue.async {
-                            self.syncTap(reason: "record-auto-stop")
-                        }
+            guard !self.isShuttingDownOnQueue,
+                  case .recording(let activeGen) = self.recordingState,
+                  activeGen == generation
+            else {
+                return
+            }
+            let entered = self.clientGate.withLock { state -> Bool in
+                guard !state.shuttingDown else { return false }
+                self.clientGroup.enter()
+                return true
+            }
+            guard entered else { return }
+
+            self.recordingState = .stopping(generation: generation)
+            self.log("record auto-stop triggered after \(clamped)s (gen=\(generation))")
+            DispatchQueue.global(qos: .utility).async {
+                defer { self.clientGroup.leave() }
+                let stopped = self.recorder.stop(expectedGeneration: generation) != nil
+                self.queue.sync {
+                    if case .stopping(let stoppingGen) = self.recordingState, stoppingGen == generation {
+                        self.recordingState = .idle
+                    }
+                    if stopped && !self.isShuttingDownOnQueue {
+                        self.syncTap(reason: "record-auto-stop")
                     }
                 }
             }
@@ -762,6 +894,11 @@ final class AgentAudioDaemon {
 
         guard let req = try? JSONDecoder().decode(ControlRequest.self, from: rawLine) else {
             reply(SimpleResponse(ok: false, error: "Malformed JSON request"))
+            return
+        }
+
+        if clientGate.withLock({ $0.shuttingDown }) {
+            reply(SimpleResponse(ok: false, error: "Daemon is shutting down"))
             return
         }
 
@@ -803,6 +940,9 @@ final class AgentAudioDaemon {
                 return
             }
             let errMsg: String? = queue.sync {
+                if self.isShuttingDownOnQueue {
+                    return "Daemon is shutting down"
+                }
                 guard let tracked = self.inspector.processInfo(pid: pid)?.tracked else {
                     return "Process \(pid) does not exist"
                 }
@@ -821,11 +961,19 @@ final class AgentAudioDaemon {
                 reply(SimpleResponse(ok: false, error: "Invalid pid"))
                 return
             }
-            queue.sync {
+            let shuttingDown: Bool = queue.sync {
+                if self.isShuttingDownOnQueue {
+                    return true
+                }
                 self.explicitPIDs.removeValue(forKey: pid)
                 self.syncTap(reason: "remove-pid")
+                return false
             }
-            reply(SimpleResponse(ok: true, pid: pid))
+            if shuttingDown {
+                reply(SimpleResponse(ok: false, error: "Daemon is shutting down"))
+            } else {
+                reply(SimpleResponse(ok: true, pid: pid))
+            }
 
         case "record-start":
             guard let rawPath = req.path else {
@@ -851,7 +999,10 @@ final class AgentAudioDaemon {
             }
 
             let errMsg: String? = queue.sync {
-                if self.recorder.isRecording {
+                if self.isShuttingDownOnQueue {
+                    return "Daemon is shutting down"
+                }
+                guard case .idle = self.recordingState, !self.recorder.isRecording else {
                     return "Recording already in progress"
                 }
                 var target: TrackedPID? = nil
@@ -865,6 +1016,7 @@ final class AgentAudioDaemon {
                 let ch = self.activeTap.map { Int($0.format.mChannelsPerFrame) } ?? 2
                 do {
                     let gen = try self.recorder.start(path: validPath, sampleRate: sr, channels: ch, target: target)
+                    self.recordingState = .recording(generation: gen)
                     if let maxSec = req.maxSeconds {
                         self.armRecordAutoStopLocked(seconds: maxSec, generation: gen)
                     }
@@ -881,19 +1033,53 @@ final class AgentAudioDaemon {
             }
 
         case "record-stop":
-            // Cancel auto-stop on queue, then run blocking drain + fsync OUTSIDE queue.
-            queue.sync {
+            // Atomically claim the active recording generation on `queue` so a concurrent
+            // `record-stop` cannot race across a new `record-start` and stop an unrelated recording.
+            enum StopClaim {
+                case shuttingDown
+                case noActiveRecording
+                case claimed(UInt64)
+            }
+            let claim: StopClaim = queue.sync {
+                if self.isShuttingDownOnQueue {
+                    return .shuttingDown
+                }
+                guard case .recording(let gen) = self.recordingState else {
+                    return .noActiveRecording
+                }
+                self.recordingState = .stopping(generation: gen)
                 self.recordAutoStopTimer?.cancel()
                 self.recordAutoStopTimer = nil
+                return .claimed(gen)
             }
-            let res = self.recorder.stop() ?? RecordingResult(
-                ok: false, path: "", durationSec: 0, sampleRate: 48_000, channels: 2,
-                frames: 0, peakDB: nil, rmsDB: nil, mutedPIDs: [], error: "No active recording"
-            )
-            queue.sync {
-                self.syncTap(reason: "record-stop")
+
+            switch claim {
+            case .shuttingDown:
+                reply(RecordingResult(
+                    ok: false, path: "", durationSec: 0, sampleRate: 48_000, channels: 2,
+                    frames: 0, peakDB: nil, rmsDB: nil, mutedPIDs: [], error: "Daemon is shutting down"
+                ))
+            case .noActiveRecording:
+                reply(RecordingResult(
+                    ok: false, path: "", durationSec: 0, sampleRate: 48_000, channels: 2,
+                    frames: 0, peakDB: nil, rmsDB: nil, mutedPIDs: [], error: "No active recording"
+                ))
+            case .claimed(let gen):
+                // Run blocking drain + fsync OUTSIDE `queue`, pinned to the claimed generation.
+                let res = self.recorder.stop(expectedGeneration: gen) ?? RecordingResult(
+                    ok: false, path: "", durationSec: 0, sampleRate: 48_000, channels: 2,
+                    frames: 0, peakDB: nil, rmsDB: nil, mutedPIDs: [], error: "No active recording"
+                )
+                queue.sync {
+                    if case .stopping(let stoppingGen) = self.recordingState, stoppingGen == gen {
+                        self.recordingState = .idle
+                    }
+                    if !self.isShuttingDownOnQueue {
+                        self.syncTap(reason: "record-stop")
+                    }
+                }
+                reply(res)
             }
-            reply(res)
 
         case "probe-permission":
             reply(probePermission())

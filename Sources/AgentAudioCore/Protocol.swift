@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -47,10 +48,28 @@ public struct AgentAudioPaths: Sendable {
         if preferredSock.utf8.count < 103 {
             self.socketPath = preferredSock
         } else {
-            let userTmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-                .appendingPathComponent("agent-audio.sock").path
-            self.socketPath = userTmp
+            let canonicalStatePath = Self.canonicalPathForHashing(state)
+            let digest = SHA256.hash(data: Data(canonicalStatePath.utf8))
+            let hashPrefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            self.socketPath = "/tmp/aa-\(hashPrefix).sock"
         }
+    }
+
+    private static func canonicalPathForHashing(_ url: URL) -> String {
+        let fm = FileManager.default
+        var current = url.standardizedFileURL
+        var trailingComponents: [String] = []
+        while current.path != "/", !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            trailingComponents.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath()
+        for component in trailingComponents.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL.path
     }
 
     public func ensurePrivateStateDir() throws {

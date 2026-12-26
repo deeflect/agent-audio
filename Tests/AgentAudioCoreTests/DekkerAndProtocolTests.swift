@@ -175,6 +175,50 @@ final class DekkerAndProtocolTests: XCTestCase {
         XCTAssertEqual(bindRes, 0, "bind failed with errno \(errno)")
     }
 
+    func testFallbackSocketPathStableAcrossSymlinkedAncestorBeforeAndAfterCreate() throws {
+        let fm = FileManager.default
+        let baseDir = fm.temporaryDirectory.appendingPathComponent("aa-symlink-test-\(UUID().uuidString)", isDirectory: true)
+        let realParent = baseDir.appendingPathComponent("real-parent", isDirectory: true)
+        let symParent = baseDir.appendingPathComponent("sym-parent", isDirectory: true)
+        try fm.createDirectory(at: realParent, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symParent, withDestinationURL: realParent)
+        defer { try? fm.removeItem(at: baseDir) }
+
+        let longNestedRel = "level-one-segment/level-two-segment/" + String(repeating: "nested-seg-", count: 6) + "state-leaf"
+        let symLeaf = symParent.appendingPathComponent(longNestedRel, isDirectory: true)
+        let realLeaf = realParent.appendingPathComponent(longNestedRel, isDirectory: true)
+
+        XCTAssertGreaterThanOrEqual(
+            symLeaf.appendingPathComponent("agent-audio.sock").path.utf8.count,
+            103,
+            "Test fixture must exceed the 103-byte sun_path threshold"
+        )
+        XCTAssertFalse(fm.fileExists(atPath: symLeaf.path))
+
+        let pathsViaSymBefore = AgentAudioPaths(environment: ["AGENT_AUDIO_STATE_DIR": symLeaf.path])
+        let pathsViaRealBefore = AgentAudioPaths(environment: ["AGENT_AUDIO_STATE_DIR": realLeaf.path])
+
+        XCTAssertTrue(pathsViaSymBefore.socketPath.hasPrefix("/tmp/aa-"))
+        XCTAssertEqual(
+            pathsViaSymBefore.socketPath,
+            pathsViaRealBefore.socketPath,
+            "Symlinked ancestor must resolve identically to real ancestor before leaf exists"
+        )
+
+        try pathsViaSymBefore.ensurePrivateStateDir()
+        XCTAssertTrue(fm.fileExists(atPath: symLeaf.path))
+
+        let pathsViaSymAfter = AgentAudioPaths(environment: ["AGENT_AUDIO_STATE_DIR": symLeaf.path])
+        let pathsViaRealAfter = AgentAudioPaths(environment: ["AGENT_AUDIO_STATE_DIR": realLeaf.path])
+
+        XCTAssertEqual(
+            pathsViaSymBefore.socketPath,
+            pathsViaSymAfter.socketPath,
+            "Fallback socketPath must be identical before and after ensurePrivateStateDir()"
+        )
+        XCTAssertEqual(pathsViaSymAfter.socketPath, pathsViaRealAfter.socketPath)
+    }
+
     // MARK: - Generation-Pinned Recording Stop Contract
 
     func testAudioRecorderStopExpectedGenerationProtectsNewRecording() throws {

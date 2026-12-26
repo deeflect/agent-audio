@@ -81,21 +81,40 @@ final class AgentAudioDaemon {
             return false
         }
 
-        installProcessListListener()
-        guard startControlSocket() else {
-            removeAllListeners()
-            releaseLock()
-            return false
-        }
         clientGate.withLock { state in
-            state.started = true
             state.shuttingDown = false
         }
         queue.sync {
             self.isShuttingDownOnQueue = false
             self.recordingState = .idle
         }
-        startWatchdogTimer()
+
+        installProcessListListener()
+        guard startControlSocket() else {
+            clientGate.withLock { state in
+                state.started = false
+                state.shuttingDown = true
+            }
+            queue.sync {
+                self.isShuttingDownOnQueue = true
+                self.removeAllListeners()
+                if let tap = self.activeTap {
+                    self.teardownTap(tap)
+                    self.activeTap = nil
+                }
+                self.tappedObjectIDs.removeAll()
+            }
+            releaseLock()
+            return false
+        }
+        clientGate.withLock { state in
+            state.started = true
+        }
+        queue.sync {
+            if !self.isShuttingDownOnQueue {
+                self.startWatchdogTimer()
+            }
+        }
 
         queue.async { [weak self] in
             self?.syncTap(reason: "startup")

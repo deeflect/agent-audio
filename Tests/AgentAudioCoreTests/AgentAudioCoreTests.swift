@@ -2,6 +2,7 @@ import AgentAudioCore
 import CoreAudio
 import CRingBuffer
 import Foundation
+import os
 import XCTest
 
 final class AgentAudioCoreTests: XCTestCase {
@@ -320,6 +321,304 @@ final class AgentAudioCoreTests: XCTestCase {
 
         let fileData = try Data(contentsOf: wavURL)
         XCTAssertEqual(fileData.count, 44 + 4800 * 2 * 2)
+    }
+
+    // MARK: - AudioRecorder Concurrency & Lifecycle Safety
+
+    private func makeStereoFloatASBD(sampleRate: Double = 48_000, channels: UInt32 = 2) -> AudioStreamBasicDescription {
+        let bytesPerFrame = channels * UInt32(MemoryLayout<Float>.size)
+        return AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: bytesPerFrame,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytesPerFrame,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+    }
+
+    private func pushStereoFrames(to recorder: AudioRecorder, frameCount: Int, amplitude: Float = 0.25, sampleRate: Double = 48_000) {
+        var samples = [Float](repeating: amplitude, count: frameCount * 2)
+        let asbd = makeStereoFloatASBD(sampleRate: sampleRate, channels: 2)
+        samples.withUnsafeMutableBytes { raw in
+            var abl = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(
+                    mNumberChannels: 2,
+                    mDataByteSize: UInt32(raw.count),
+                    mData: raw.baseAddress
+                )
+            )
+            withUnsafePointer(to: &abl) { ptr in
+                recorder.consume(bufferList: ptr, format: asbd)
+            }
+        }
+    }
+
+    private func assertValidWAV(
+        at url: URL,
+        expectedSampleRate: Int,
+        expectedChannels: Int,
+        expectedFrames: Int? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let data = try Data(contentsOf: url)
+        XCTAssertGreaterThanOrEqual(data.count, 44, "WAV file too small: \(url.lastPathComponent)", file: file, line: line)
+        XCTAssertEqual(String(data: data[0..<4], encoding: .ascii), "RIFF", file: file, line: line)
+        XCTAssertEqual(String(data: data[8..<12], encoding: .ascii), "WAVE", file: file, line: line)
+        XCTAssertEqual(String(data: data[12..<16], encoding: .ascii), "fmt ", file: file, line: line)
+        XCTAssertEqual(String(data: data[36..<40], encoding: .ascii), "data", file: file, line: line)
+
+        let riffSize = data[4..<8].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
+        let channels = data[22..<24].withUnsafeBytes { $0.loadUnaligned(as: UInt16.self).littleEndian }
+        let sampleRate = data[24..<28].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
+        let dataSize = data[40..<44].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
+
+        XCTAssertEqual(Int(channels), expectedChannels, file: file, line: line)
+        XCTAssertEqual(Int(sampleRate), expectedSampleRate, file: file, line: line)
+        XCTAssertEqual(Int(dataSize), data.count - 44, "data chunk size mismatch", file: file, line: line)
+        XCTAssertEqual(riffSize, 36 + dataSize, "RIFF chunk size mismatch", file: file, line: line)
+        XCTAssertEqual(Int(riffSize), data.count - 8, "RIFF size vs file size mismatch", file: file, line: line)
+
+        if let expectedFrames {
+            XCTAssertEqual(Int(dataSize), expectedFrames * expectedChannels * 2, "frame count mismatch", file: file, line: line)
+        }
+    }
+
+    func testDuplicateStartDoesNotTruncateActiveOrExistingFile() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let activeURL = tmpDir.appendingPathComponent("active.wav")
+        let otherURL = tmpDir.appendingPathComponent("existing.wav")
+        let sentinel = Data("existing-file-must-not-be-truncated".utf8)
+        try sentinel.write(to: otherURL)
+
+        let recorder = AudioRecorder()
+        let gen = try recorder.start(path: activeURL.path, sampleRate: 48_000, channels: 2, target: nil)
+        XCTAssertEqual(gen, 1)
+
+        // Write initial audio and allow the periodic drain timer to flush bytes to disk.
+        pushStereoFrames(to: recorder, frameCount: 4800, amplitude: 0.2)
+        Thread.sleep(forTimeInterval: 0.04)
+
+        // Duplicate start targeting the active recording path must fail without truncating it.
+        XCTAssertThrowsError(try recorder.start(path: activeURL.path, sampleRate: 48_000, channels: 2, target: nil)) { err in
+            XCTAssertEqual(err as? WAVError, .alreadyRecording)
+        }
+
+        // Duplicate start targeting a separate existing file must fail without truncating it.
+        XCTAssertThrowsError(try recorder.start(path: otherURL.path, sampleRate: 48_000, channels: 2, target: nil)) { err in
+            XCTAssertEqual(err as? WAVError, .alreadyRecording)
+        }
+        XCTAssertEqual(try Data(contentsOf: otherURL), sentinel)
+
+        // Active recording must still capture subsequent samples and finalize intact.
+        pushStereoFrames(to: recorder, frameCount: 2400, amplitude: 0.2)
+        let res = try XCTUnwrap(recorder.stop(expectedGeneration: gen))
+        XCTAssertTrue(res.ok, "Unexpected error: \(res.error ?? "")")
+        XCTAssertEqual(res.frames, 7200)
+        try assertValidWAV(at: activeURL, expectedSampleRate: 48_000, expectedChannels: 2, expectedFrames: 7200)
+
+        // Concurrent start() race from idle: only one caller wins; all losing files remain untouched.
+        let competitors = 8
+        var candidateURLs: [URL] = []
+        var sentinels: [Data] = []
+        for i in 0..<competitors {
+            let u = tmpDir.appendingPathComponent("race-\(i).wav")
+            let s = Data("sentinel-content-\(i)-keep-intact".utf8)
+            try s.write(to: u)
+            candidateURLs.append(u)
+            sentinels.append(s)
+        }
+
+        let winnersLock = OSAllocatedUnfairLock(initialState: [Int]())
+        let errorsLock = OSAllocatedUnfairLock(initialState: [WAVError]())
+        let startGate = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+
+        for i in 0..<competitors {
+            let url = candidateURLs[i]
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                startGate.wait()
+                do {
+                    _ = try recorder.start(path: url.path, sampleRate: 48_000, channels: 2, target: nil)
+                    winnersLock.withLock { $0.append(i) }
+                } catch let err as WAVError {
+                    errorsLock.withLock { $0.append(err) }
+                } catch {
+                    XCTFail("Unexpected error type: \(error)")
+                }
+            }
+        }
+        for _ in 0..<competitors { startGate.signal() }
+        group.wait()
+
+        let winners = winnersLock.withLock { $0 }
+        let errors = errorsLock.withLock { $0 }
+        XCTAssertEqual(winners.count, 1)
+        XCTAssertEqual(errors.count, competitors - 1)
+        XCTAssertTrue(errors.allSatisfy { $0 == .alreadyRecording })
+
+        let winnerIdx = try XCTUnwrap(winners.first)
+        for i in 0..<competitors where i != winnerIdx {
+            XCTAssertEqual(try Data(contentsOf: candidateURLs[i]), sentinels[i], "Losing start() truncated file \(i)")
+        }
+
+        let raceStop = try XCTUnwrap(recorder.stop())
+        XCTAssertTrue(raceStop.ok, "Unexpected error: \(raceStop.error ?? "")")
+        try assertValidWAV(at: candidateURLs[winnerIdx], expectedSampleRate: 48_000, expectedChannels: 2, expectedFrames: raceStop.frames)
+    }
+
+    func testStopIsIdempotentAndMismatchedGenerationDoesNotInterrupt() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let recorder = AudioRecorder()
+
+        // Idempotent stop when never started.
+        let idleStop1 = try XCTUnwrap(recorder.stop())
+        XCTAssertFalse(idleStop1.ok)
+        XCTAssertEqual(idleStop1.error, "No active recording")
+
+        let idleStop2 = try XCTUnwrap(recorder.stop())
+        XCTAssertFalse(idleStop2.ok)
+        XCTAssertEqual(idleStop2.error, "No active recording")
+
+        XCTAssertNil(recorder.stop(expectedGeneration: 1))
+
+        // Start recording and verify mismatched generation leaves recording + ring active.
+        let wavURL = tmpDir.appendingPathComponent("gen-check.wav")
+        let gen = try recorder.start(path: wavURL.path, sampleRate: 48_000, channels: 2, target: nil)
+        XCTAssertNil(recorder.stop(expectedGeneration: gen &+ 1))
+        XCTAssertTrue(recorder.isRecording)
+
+        pushStereoFrames(to: recorder, frameCount: 1024, amplitude: 0.25)
+
+        let res = try XCTUnwrap(recorder.stop(expectedGeneration: gen))
+        XCTAssertTrue(res.ok, "Unexpected error: \(res.error ?? "")")
+        XCTAssertEqual(res.frames, 1024)
+        XCTAssertFalse(recorder.isRecording)
+        try assertValidWAV(at: wavURL, expectedSampleRate: 48_000, expectedChannels: 2, expectedFrames: 1024)
+
+        // Repeated stops after completion remain idempotent and do not modify the finalized file.
+        let finalizedBytes = try Data(contentsOf: wavURL)
+        let afterStop1 = try XCTUnwrap(recorder.stop())
+        XCTAssertFalse(afterStop1.ok)
+        XCTAssertEqual(afterStop1.error, "No active recording")
+        XCTAssertNil(recorder.stop(expectedGeneration: gen))
+        XCTAssertEqual(try Data(contentsOf: wavURL), finalizedBytes)
+    }
+
+    func testRepeatedAndConcurrentStartStopCyclesProduceValidWAVHeaders() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let recorder = AudioRecorder()
+        let keepProducing = OSAllocatedUnfairLock(initialState: true)
+        let producerDone = DispatchGroup()
+        producerDone.enter()
+        DispatchQueue.global(qos: .userInteractive).async {
+            defer { producerDone.leave() }
+            while keepProducing.withLock({ $0 }) {
+                self.pushStereoFrames(to: recorder, frameCount: 256, amplitude: 0.15)
+                usleep(500)
+            }
+        }
+
+        defer {
+            keepProducing.withLock { $0 = false }
+            producerDone.wait()
+        }
+
+        // Part 1: Repeated sequential start/stop cycles while RT-like producer pushes continuously.
+        var lastGen: UInt64 = 0
+        for i in 0..<20 {
+            let url = tmpDir.appendingPathComponent("seq-\(i).wav")
+            let gen = try recorder.start(path: url.path, sampleRate: 48_000, channels: 2, target: nil)
+            XCTAssertGreaterThan(gen, lastGen)
+            lastGen = gen
+
+            // Vary duration across drainTimer boundaries (0..30ms).
+            if i % 4 == 0 {
+                Thread.sleep(forTimeInterval: 0.03)
+            } else {
+                usleep(UInt32((i % 5) * 2_000))
+            }
+
+            let res = try XCTUnwrap(recorder.stop(expectedGeneration: gen))
+            XCTAssertTrue(res.ok, "Cycle \(i) failed: \(res.error ?? "")")
+            XCTAssertEqual(res.path, url.path)
+            try assertValidWAV(at: url, expectedSampleRate: 48_000, expectedChannels: 2, expectedFrames: res.frames)
+        }
+
+        // Part 2: Concurrent start() and stop() storm across multiple threads.
+        let finalizedLock = OSAllocatedUnfairLock(initialState: [RecordingResult]())
+        let stormGroup = DispatchGroup()
+        let workers = 4
+        let iterationsPerWorker = 15
+
+        for w in 0..<workers {
+            stormGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { stormGroup.leave() }
+                for iter in 0..<iterationsPerWorker {
+                    let url = tmpDir.appendingPathComponent("storm-\(w)-\(iter).wav")
+                    do {
+                        _ = try recorder.start(path: url.path, sampleRate: 48_000, channels: 2, target: nil)
+                        usleep(UInt32((iter % 3) * 1_500))
+                        if let res = recorder.stop(), res.ok {
+                            finalizedLock.withLock { $0.append(res) }
+                        }
+                    } catch WAVError.alreadyRecording {
+                        // Expected under contention; concurrently attempt stop to stress start/stop overlap.
+                        if let res = recorder.stop(), res.ok {
+                            finalizedLock.withLock { $0.append(res) }
+                        }
+                    } catch {
+                        XCTFail("Unexpected start error in storm: \(error)")
+                    }
+                }
+            }
+        }
+        stormGroup.wait()
+
+        if let tail = recorder.stop(), tail.ok {
+            finalizedLock.withLock { $0.append(tail) }
+        }
+
+        let results = finalizedLock.withLock { $0 }
+        XCTAssertGreaterThan(results.count, 0)
+        for res in results {
+            XCTAssertTrue(res.ok, "Unexpected error in \(res.path): \(res.error ?? "")")
+            let url = URL(fileURLWithPath: res.path)
+            try assertValidWAV(at: url, expectedSampleRate: res.sampleRate, expectedChannels: res.channels, expectedFrames: res.frames)
+        }
+    }
+
+    func testDeinitWhileRecordingCancelsCleanly() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let wavURL = tmpDir.appendingPathComponent("abandoned.wav")
+        do {
+            let recorder = AudioRecorder()
+            _ = try recorder.start(path: wavURL.path, sampleRate: 48_000, channels: 2, target: nil)
+            pushStereoFrames(to: recorder, frameCount: 512, amplitude: 0.1)
+        }
+        // Give any pending timer interval a chance to elapse without crashing.
+        Thread.sleep(forTimeInterval: 0.04)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wavURL.path))
     }
 
     // MARK: - Input Validation & Protocol

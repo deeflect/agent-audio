@@ -11,6 +11,7 @@ public enum WAVError: Error, LocalizedError, Equatable {
     case invalidChannels(Int)
     case dataSizeOverflow(UInt64)
     case openFailed(String)
+    case alreadyRecording
 
     public var errorDescription: String? {
         switch self {
@@ -18,6 +19,7 @@ public enum WAVError: Error, LocalizedError, Equatable {
         case .invalidChannels(let ch): return "Invalid channel count: \(ch)"
         case .dataSizeOverflow(let bytes): return "WAV data size exceeds 4 GiB RIFF limit: \(bytes)"
         case .openFailed(let msg): return msg
+        case .alreadyRecording: return "Recording already in progress"
         }
     }
 }
@@ -174,7 +176,11 @@ public final class AudioRecorder: @unchecked Sendable {
     }
 
     deinit {
+        drainTimer?.cancel()
+        drainTimer = nil
         aa_ring_set_active(ring, false)
+        try? writerFH?.close()
+        writerFH = nil
         aa_ring_destroy(ring)
     }
 
@@ -201,29 +207,36 @@ public final class AudioRecorder: @unchecked Sendable {
         target: TrackedPID?
     ) throws -> UInt64 {
         let url = URL(fileURLWithPath: path)
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-
-        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
-            let err = String(cString: strerror(errno))
-            throw WAVError.openFailed("Cannot open output WAV at \(path): \(err)")
-        }
-
-        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         let initSR = sampleRate > 0 ? sampleRate : 48_000
         let initCh = channels > 0 ? channels : 2
-        do {
-            let header = try makeWAVHeader(dataBytes: 0, sampleRate: initSR, channels: initCh)
-            try fh.write(contentsOf: header)
-        } catch {
-            try? fh.close()
-            throw error
-        }
 
-        writeQueue.sync {
+        return try writeQueue.sync {
+            let alreadyActive = metaLock.withLock { self.active }
+            if alreadyActive {
+                throw WAVError.alreadyRecording
+            }
+
+            let header = try makeWAVHeader(dataBytes: 0, sampleRate: initSR, channels: initCh)
+
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+
+            let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else {
+                let err = String(cString: strerror(errno))
+                throw WAVError.openFailed("Cannot open output WAV at \(path): \(err)")
+            }
+
+            let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            do {
+                try fh.write(contentsOf: header)
+            } catch {
+                try? fh.close()
+                throw error
+            }
+
             self.drainTimer?.cancel()
             self.drainTimer = nil
             self.writerFH = fh
@@ -234,6 +247,17 @@ public final class AudioRecorder: @unchecked Sendable {
             self.writeError = nil
             self.hitRIFFLimit = false
 
+            let gen: UInt64 = metaLock.withLock {
+                self.generation &+= 1
+                self.active = true
+                self.outputURL = url
+                self.seenPIDs = []
+                self.targetPID = target
+                self.defaultSampleRate = initSR
+                self.defaultChannels = initCh
+                return self.generation
+            }
+
             aa_ring_reset(self.ring, true)
 
             let t = DispatchSource.makeTimerSource(queue: self.writeQueue)
@@ -243,17 +267,8 @@ public final class AudioRecorder: @unchecked Sendable {
             }
             t.resume()
             self.drainTimer = t
-        }
 
-        return metaLock.withLock {
-            self.generation &+= 1
-            self.active = true
-            self.outputURL = url
-            self.seenPIDs = []
-            self.targetPID = target
-            self.defaultSampleRate = initSR
-            self.defaultChannels = initCh
-            return self.generation
+            return gen
         }
     }
 
@@ -313,9 +328,6 @@ public final class AudioRecorder: @unchecked Sendable {
 
     private func drainRingLockedOnWriteQueue() {
         guard let fh = writerFH else { return }
-        let ch = max(1, Int(aa_ring_channels(ring)))
-        let frameBytes = UInt64(ch * 2)
-        let alignedLimit = (maxWAVDataBytes / frameBytes) * frameBytes
 
         while true {
             let popped: Int = drainScratch.withUnsafeMutableBufferPointer { buf in
@@ -324,6 +336,10 @@ public final class AudioRecorder: @unchecked Sendable {
             }
             if popped == 0 { break }
             if writeError != nil || hitRIFFLimit { continue }
+
+            let ch = max(1, Int(aa_ring_channels(ring)))
+            let frameBytes = UInt64(ch * 2)
+            let alignedLimit = (maxWAVDataBytes / frameBytes) * frameBytes
 
             let bytesNeeded = UInt64(popped) * 2
             var samplesToWrite = popped
@@ -360,59 +376,46 @@ public final class AudioRecorder: @unchecked Sendable {
     /// Stops recording, drains any buffered samples, finalizes the WAV header, and closes the file.
     /// If `expectedGeneration` is provided and does not match the current recording, returns nil without stopping.
     public func stop(expectedGeneration: UInt64? = nil) -> RecordingResult? {
-        let snap = metaLock.withLock { () -> (Bool, URL?, [Int32], Int, Int)? in
-            if let exp = expectedGeneration, (!active || generation != exp) {
-                return nil
-            }
-            let was = active
-            active = false
-            let res = (was, outputURL, Array(seenPIDs).sorted(), defaultSampleRate, defaultChannels)
-            outputURL = nil
-            targetPID = nil
-            seenPIDs.removeAll()
-            return res
-        }
-
-        guard let snap else { return nil }
-        aa_ring_set_active(ring, false)
-
-        guard snap.0, let url = snap.1 else {
-            return RecordingResult(
-                ok: false,
-                path: "",
-                durationSec: 0,
-                sampleRate: 48_000,
-                channels: 2,
-                frames: 0,
-                peakDB: nil,
-                rmsDB: nil,
-                mutedPIDs: [],
-                droppedSamples: 0,
-                error: "No active recording"
-            )
-        }
-
-        var finalBytes: UInt64 = 0
-        var finalPeak: Int32 = 0
-        var finalSumSq: Double = 0
-        var finalSamples: UInt64 = 0
-        var finalError: String?
-        var finalSR = snap.3
-        var finalCh = snap.4
-        var dropped: UInt64 = 0
-
         writeQueue.sync {
+            let state = metaLock.withLock { () -> (matches: Bool, wasActive: Bool, defaultSR: Int, defaultCh: Int) in
+                if let exp = expectedGeneration, (!active || generation != exp) {
+                    return (false, active, defaultSampleRate, defaultChannels)
+                }
+                return (true, active, defaultSampleRate, defaultChannels)
+            }
+
+            guard state.matches else { return nil }
+
+            guard state.wasActive else {
+                return RecordingResult(
+                    ok: false,
+                    path: "",
+                    durationSec: 0,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    frames: 0,
+                    peakDB: nil,
+                    rmsDB: nil,
+                    mutedPIDs: [],
+                    droppedSamples: 0,
+                    error: "No active recording"
+                )
+            }
+
             self.drainTimer?.cancel()
             self.drainTimer = nil
+
+            aa_ring_set_active(self.ring, false)
             self.drainRingLockedOnWriteQueue()
 
             let ringSR = Int(aa_ring_sample_rate(self.ring))
             let ringCh = Int(aa_ring_channels(self.ring))
-            if ringSR > 0 { finalSR = ringSR }
-            if ringCh > 0 { finalCh = ringCh }
-            dropped = aa_ring_dropped_samples(self.ring)
+            let finalSR = ringSR > 0 ? ringSR : state.defaultSR
+            let finalCh = ringCh > 0 ? ringCh : state.defaultCh
+            let dropped = aa_ring_dropped_samples(self.ring)
 
             if let fh = self.writerFH {
+                self.writerFH = nil
                 do {
                     let headerBytes = UInt32(min(maxWAVDataBytes, self.writtenBytes))
                     let header = try makeWAVHeader(dataBytes: headerBytes, sampleRate: finalSR, channels: finalCh)
@@ -426,43 +429,70 @@ public final class AudioRecorder: @unchecked Sendable {
                     }
                     try? fh.close()
                 }
-                self.writerFH = nil
             }
 
-            finalBytes = self.writtenBytes
-            finalPeak = self.peakInt16
-            finalSumSq = self.sumSquaresNorm
-            finalSamples = self.totalSamplesWritten
+            let meta = metaLock.withLock { () -> (URL?, [Int32]) in
+                let res = (outputURL, Array(seenPIDs).sorted())
+                active = false
+                outputURL = nil
+                targetPID = nil
+                seenPIDs.removeAll()
+                return res
+            }
 
+            let finalBytes = self.writtenBytes
+            let finalPeak = self.peakInt16
+            let finalSumSq = self.sumSquaresNorm
+            let finalSamples = self.totalSamplesWritten
+
+            let finalError: String?
             if let err = self.writeError {
                 finalError = err
             } else if aa_ring_format_changed(self.ring) {
                 finalError = "Audio stream format changed mid-recording; remaining samples were dropped"
             } else if self.hitRIFFLimit {
                 finalError = "WAV reached 4 GiB RIFF size limit and was truncated cleanly"
+            } else {
+                finalError = nil
             }
+
+            guard let url = meta.0 else {
+                return RecordingResult(
+                    ok: false,
+                    path: "",
+                    durationSec: 0,
+                    sampleRate: 48_000,
+                    channels: 2,
+                    frames: 0,
+                    peakDB: nil,
+                    rmsDB: nil,
+                    mutedPIDs: [],
+                    droppedSamples: 0,
+                    error: "No active recording"
+                )
+            }
+
+            let frames = finalCh > 0 ? Int(finalBytes / UInt64(finalCh * 2)) : 0
+            let dur = finalSR > 0 ? Double(frames) / Double(finalSR) : 0
+            let levels = computeAudioLevels(
+                peakInt16: finalPeak,
+                sumSquaresNormalized: finalSumSq,
+                sampleCount: finalSamples
+            )
+
+            return RecordingResult(
+                ok: finalError == nil,
+                path: url.path,
+                durationSec: (dur * 100.0).rounded() / 100.0,
+                sampleRate: finalSR,
+                channels: finalCh,
+                frames: frames,
+                peakDB: levels.peakDB,
+                rmsDB: levels.rmsDB,
+                mutedPIDs: meta.1,
+                droppedSamples: dropped,
+                error: finalError
+            )
         }
-
-        let frames = finalCh > 0 ? Int(finalBytes / UInt64(finalCh * 2)) : 0
-        let dur = finalSR > 0 ? Double(frames) / Double(finalSR) : 0
-        let levels = computeAudioLevels(
-            peakInt16: finalPeak,
-            sumSquaresNormalized: finalSumSq,
-            sampleCount: finalSamples
-        )
-
-        return RecordingResult(
-            ok: finalError == nil,
-            path: url.path,
-            durationSec: (dur * 100.0).rounded() / 100.0,
-            sampleRate: finalSR,
-            channels: finalCh,
-            frames: frames,
-            peakDB: levels.peakDB,
-            rmsDB: levels.rmsDB,
-            mutedPIDs: snap.2,
-            droppedSamples: dropped,
-            error: finalError
-        )
     }
 }

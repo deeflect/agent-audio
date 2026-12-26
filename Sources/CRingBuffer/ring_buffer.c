@@ -46,8 +46,10 @@ void aa_ring_destroy(aa_spsc_ring *ring) {
 
 void aa_ring_reset(aa_spsc_ring *ring, bool active) {
     if (!ring) return;
-    atomic_store_explicit(&ring->active, false, memory_order_release);
-    while (atomic_load_explicit(&ring->in_producer, memory_order_acquire) > 0) {
+    // Dekker store-then-load pair with aa_ring_try_enter_producer:
+    // both sides must use seq_cst so ARM64/C11 cannot reorder store(active) past load(in_producer).
+    atomic_store_explicit(&ring->active, false, memory_order_seq_cst);
+    while (atomic_load_explicit(&ring->in_producer, memory_order_seq_cst) > 0) {
         sched_yield();
     }
     atomic_store_explicit(&ring->write_idx, 0, memory_order_relaxed);
@@ -56,14 +58,14 @@ void aa_ring_reset(aa_spsc_ring *ring, bool active) {
     atomic_store_explicit(&ring->sample_rate, 0, memory_order_relaxed);
     atomic_store_explicit(&ring->channels, 0, memory_order_relaxed);
     atomic_store_explicit(&ring->format_changed, false, memory_order_relaxed);
-    atomic_store_explicit(&ring->active, active, memory_order_release);
+    atomic_store_explicit(&ring->active, active, memory_order_seq_cst);
 }
 
 void aa_ring_set_active(aa_spsc_ring *ring, bool active) {
     if (!ring) return;
-    atomic_store_explicit(&ring->active, active, memory_order_release);
+    atomic_store_explicit(&ring->active, active, memory_order_seq_cst);
     if (!active) {
-        while (atomic_load_explicit(&ring->in_producer, memory_order_acquire) > 0) {
+        while (atomic_load_explicit(&ring->in_producer, memory_order_seq_cst) > 0) {
             sched_yield();
         }
     }
@@ -76,8 +78,8 @@ bool aa_ring_is_active(const aa_spsc_ring *ring) {
 
 bool aa_ring_try_enter_producer(aa_spsc_ring *ring) {
     if (!ring) return false;
-    atomic_fetch_add_explicit(&ring->in_producer, 1, memory_order_acq_rel);
-    if (!atomic_load_explicit(&ring->active, memory_order_acquire)) {
+    atomic_fetch_add_explicit(&ring->in_producer, 1, memory_order_seq_cst);
+    if (!atomic_load_explicit(&ring->active, memory_order_seq_cst)) {
         atomic_fetch_sub_explicit(&ring->in_producer, 1, memory_order_release);
         return false;
     }

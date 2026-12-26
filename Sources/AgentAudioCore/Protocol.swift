@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -47,9 +48,12 @@ public struct AgentAudioPaths: Sendable {
         if preferredSock.utf8.count < 103 {
             self.socketPath = preferredSock
         } else {
-            let userTmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-                .appendingPathComponent("agent-audio.sock").path
-            self.socketPath = userTmp
+            let canonicalStatePath = state.standardizedFileURL
+                .resolvingSymlinksInPath()
+                .standardizedFileURL.path
+            let digest = SHA256.hash(data: Data(canonicalStatePath.utf8))
+            let hashPrefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+            self.socketPath = "/tmp/aa-\(hashPrefix).sock"
         }
     }
 

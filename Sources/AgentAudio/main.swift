@@ -205,7 +205,7 @@ case "record-start":
         exit(1)
     }
     let outPath: String
-    switch validateOutputPath(args[1]) {
+    switch validateOutputPath(args[1], allowRelative: true) {
     case .success(let p): outPath = p
     case .failure(let e):
         fputs("\(e.localizedDescription)\n", stderr)
@@ -266,7 +266,7 @@ case "record":
         exit(1)
     }
     let outPath: String
-    switch validateOutputPath(args[1]) {
+    switch validateOutputPath(args[1], allowRelative: true) {
     case .success(let p): outPath = p
     case .failure(let e):
         fputs("\(e.localizedDescription)\n", stderr)

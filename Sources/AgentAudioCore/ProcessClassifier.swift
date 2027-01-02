@@ -1,4 +1,115 @@
+import Darwin
 import Foundation
+import os
+
+public struct CachedProcessInfo: Equatable, Sendable {
+    public let ppid: pid_t
+    public let path: String
+    public let args: [String]
+
+    public init(ppid: pid_t, path: String, args: [String]) {
+        self.ppid = ppid
+        self.path = path
+        self.args = args
+    }
+}
+
+/// Walks `[self, parent, grandparent, ...]` up to `maxDepth`, cycle-safe, stopping at PID <= 1,
+/// memoizing `(ppid, path, args)` per PID in `cache` across a scan.
+public func resolveAncestorChain(
+    of pid: pid_t,
+    maxDepth: Int = 8,
+    cache: inout [pid_t: CachedProcessInfo],
+    fetch: (pid_t) -> CachedProcessInfo
+) -> (ppid: pid_t, chain: [ProcessNode]) {
+    guard maxDepth > 0 else { return (0, []) }
+    var chain: [ProcessNode] = []
+    var visited: Set<pid_t> = []
+    var cur = pid
+    var immediatePPID: pid_t = 0
+
+    for depth in 0..<maxDepth {
+        guard cur > 1, !visited.contains(cur) else { break }
+        visited.insert(cur)
+
+        let entry: CachedProcessInfo
+        if let cached = cache[cur] {
+            entry = cached
+        } else {
+            let fetched = fetch(cur)
+            cache[cur] = fetched
+            entry = fetched
+        }
+
+        if depth == 0 {
+            immediatePPID = entry.ppid
+        }
+
+        chain.append(ProcessNode(pid: cur, path: entry.path, args: entry.args))
+
+        if entry.ppid <= 1 || entry.ppid == cur { break }
+        cur = entry.ppid
+    }
+
+    return (immediatePPID, chain)
+}
+
+/// Caches parsed `patterns.txt` rules by `(mtime, size, ino)` so unchanged files are not re-read on every scan.
+public final class PatternFileCache: @unchecked Sendable {
+    private struct Stamp: Equatable {
+        let dev: Int32
+        let ino: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private struct Entry {
+        let stamp: Stamp
+        let rules: [PatternRule]
+    }
+
+    private let entries = OSAllocatedUnfairLock<[String: Entry]>(initialState: [:])
+    private let reader: @Sendable (URL) -> String?
+
+    public init(reader: @escaping @Sendable (URL) -> String? = { try? String(contentsOf: $0, encoding: .utf8) }) {
+        self.reader = reader
+    }
+
+    public func load(from url: URL) -> [PatternRule] {
+        let key = url.standardizedFileURL.path
+        var st = Darwin.stat()
+        guard key.withCString({ stat($0, &st) }) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            entries.withLock { _ = $0.removeValue(forKey: key) }
+            return []
+        }
+        let stamp = Stamp(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+
+        if let hit = entries.withLock({ $0[key] }), hit.stamp == stamp {
+            return hit.rules
+        }
+
+        guard let text = reader(url) else {
+            entries.withLock { _ = $0.removeValue(forKey: key) }
+            return []
+        }
+
+        let rules = parsePatterns(text)
+        entries.withLock { dict in
+            if dict.count >= 8, dict[key] == nil {
+                dict.removeAll()
+            }
+            dict[key] = Entry(stamp: stamp, rules: rules)
+        }
+        return rules
+    }
+}
 
 public struct ProcessNode: Equatable, Sendable {
     public let pid: Int32
@@ -124,7 +235,8 @@ private func isBrowserBinaryPath(_ path: String) -> Bool {
         || lower.contains("firefox")
         || lower.contains("playwright")
         || lower.contains("edge")
-        || lower.contains("arc")
+        || lower.contains("/arc.app/")
+        || lower.contains("/arc helper")
         || lower.contains("electron")
         || lower.contains("headless_shell")
 }

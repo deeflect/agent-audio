@@ -16,11 +16,10 @@ final class ProcessInspector {
         return 1_048_576
     }()
 
-    private var procArgsScratch: [UInt8]
+    private var procArgsScratch: [UInt8] = []
+    private let patternCache = PatternFileCache()
 
-    init() {
-        self.procArgsScratch = [UInt8](repeating: 0, count: Self.cachedArgMax)
-    }
+    init() {}
 
     func processPath(pid: pid_t) -> String {
         var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
@@ -51,6 +50,9 @@ final class ProcessInspector {
     }
 
     func processArgs(pid: pid_t) -> [String] {
+        if procArgsScratch.isEmpty {
+            procArgsScratch = [UInt8](repeating: 0, count: Self.cachedArgMax)
+        }
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = procArgsScratch.count
         let res = procArgsScratch.withUnsafeMutableBytes { raw -> Int32 in
@@ -64,37 +66,38 @@ final class ProcessInspector {
         }
     }
 
-    /// Walks `[self, parent, grandparent, ...]` up to `maxDepth`, cycle-safe, stopping at PID <= 1.
-    func ancestorChain(of pid: pid_t, maxDepth: Int = 8) -> (ppid: pid_t, chain: [ProcessNode]) {
-        var chain: [ProcessNode] = []
-        var visited: Set<pid_t> = []
-        var cur = pid
-        var immediatePPID: pid_t = 0
-
-        for depth in 0..<maxDepth {
-            guard cur > 1, !visited.contains(cur) else { break }
-            visited.insert(cur)
-
-            let info = processInfo(pid: cur)
-            let ppid = info?.ppid ?? 0
-            if depth == 0 {
-                immediatePPID = ppid
-            }
-
-            let path = processPath(pid: cur)
-            let args = processArgs(pid: cur)
-            chain.append(ProcessNode(pid: cur, path: path, args: args))
-
-            if ppid <= 1 || ppid == cur { break }
-            cur = ppid
+    private func fetchProcessSnapshot(pid: pid_t) -> CachedProcessInfo {
+        guard let info = processInfo(pid: pid) else {
+            return CachedProcessInfo(ppid: 0, path: "", args: [])
         }
+        return CachedProcessInfo(
+            ppid: info.ppid,
+            path: processPath(pid: pid),
+            args: processArgs(pid: pid)
+        )
+    }
 
-        return (immediatePPID, chain)
+    /// Walks `[self, parent, grandparent, ...]` up to `maxDepth`, cycle-safe, stopping at PID <= 1.
+    func ancestorChain(
+        of pid: pid_t,
+        maxDepth: Int = 8,
+        cache: inout [pid_t: CachedProcessInfo]
+    ) -> (ppid: pid_t, chain: [ProcessNode]) {
+        resolveAncestorChain(
+            of: pid,
+            maxDepth: maxDepth,
+            cache: &cache,
+            fetch: { self.fetchProcessSnapshot(pid: $0) }
+        )
+    }
+
+    func ancestorChain(of pid: pid_t, maxDepth: Int = 8) -> (ppid: pid_t, chain: [ProcessNode]) {
+        var cache: [pid_t: CachedProcessInfo] = [:]
+        return ancestorChain(of: pid, maxDepth: maxDepth, cache: &cache)
     }
 
     func loadExtraPatterns(from url: URL) -> [PatternRule] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        return parsePatterns(text)
+        patternCache.load(from: url)
     }
 
     func listAllClients(
@@ -102,11 +105,17 @@ final class ProcessInspector {
         explicitPIDs: Set<Int32>
     ) -> [AudioClientInfo] {
         let myPID = getpid()
-        return getCoreAudioProcessObjects().compactMap { obj in
+        let objects = getCoreAudioProcessObjects()
+        guard !objects.isEmpty else { return [] }
+
+        var pidCache: [pid_t: CachedProcessInfo] = [:]
+        pidCache.reserveCapacity(objects.count * 4)
+
+        return objects.compactMap { obj in
             let pid = getProcessPID(obj)
             guard pid > 0, pid != myPID else { return nil }
 
-            let (ppid, chain) = ancestorChain(of: pid)
+            let (ppid, chain) = ancestorChain(of: pid, cache: &pidCache)
             let selfPath = chain.first?.path ?? ""
             let selfArgs = chain.first?.args ?? []
             let classification = classifyAgentProcess(

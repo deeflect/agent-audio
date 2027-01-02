@@ -13,6 +13,7 @@ public enum AgentAudioDefaults {
     public static let version = "1.1.0"
     public static let maxRecordingSeconds: Double = 86_400.0
     public static let minRecordingSeconds: Double = 0.2
+    public static let watchdogIntervalSeconds: Double = 5.0
 }
 
 public struct AgentAudioPaths: Sendable {
@@ -193,13 +194,33 @@ public func validateDuration(_ raw: String) -> Result<Double, ValidationError> {
     return .success(v)
 }
 
-public func validateOutputPath(_ raw: String) -> Result<String, ValidationError> {
+public func validateOutputPath(_ raw: String, allowRelative: Bool = false) -> Result<String, ValidationError> {
     if raw.isEmpty || raw.contains("\0") || raw.contains("\n") || raw.contains("\r") || raw.contains("\t") {
         return .failure(.invalidOutputPath("Invalid output path: contains empty or control characters"))
     }
-    let resolved = URL(fileURLWithPath: raw).standardizedFileURL.path
-    guard resolved.hasPrefix("/") else {
-        return .failure(.invalidOutputPath("Output path must resolve to an absolute path"))
+    let candidate: String
+    if allowRelative {
+        let expanded = (raw as NSString).expandingTildeInPath
+        guard !expanded.isEmpty else {
+            return .failure(.invalidOutputPath("Output path must resolve to an absolute path"))
+        }
+        if expanded.hasPrefix("/") {
+            candidate = expanded
+        } else {
+            let cwd = FileManager.default.currentDirectoryPath
+            candidate = URL(fileURLWithPath: cwd, isDirectory: true)
+                .appendingPathComponent(expanded)
+                .path
+        }
+    } else {
+        guard raw.hasPrefix("/") else {
+            return .failure(.invalidOutputPath("Output path must be an absolute path"))
+        }
+        candidate = raw
+    }
+    let resolved = URL(fileURLWithPath: candidate).standardizedFileURL.path
+    guard resolved.hasPrefix("/"), resolved != "/" else {
+        return .failure(.invalidOutputPath("Output path must resolve to an absolute file path"))
     }
     return .success(resolved)
 }

@@ -27,6 +27,7 @@ final class AgentAudioDaemon {
 
     private enum RecordingState {
         case idle
+        case starting
         case recording(generation: UInt64)
         case stopping(generation: UInt64)
     }
@@ -396,8 +397,9 @@ final class AgentAudioDaemon {
     }
 
     private func startWatchdogTimer() {
+        let interval = AgentAudioDefaults.watchdogIntervalSeconds
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 1.0, repeating: 1.5)
+        t.schedule(deadline: .now() + interval, repeating: interval)
         t.setEventHandler { [weak self] in
             self?.syncTap(reason: "tick")
         }
@@ -998,39 +1000,88 @@ final class AgentAudioDaemon {
                 return
             }
 
-            let errMsg: String? = queue.sync {
+            enum StartClaim {
+                case failed(String)
+                case claimed(sampleRate: Int, channels: Int, target: TrackedPID?)
+            }
+            let claim: StartClaim = queue.sync {
                 if self.isShuttingDownOnQueue {
-                    return "Daemon is shutting down"
+                    return .failed("Daemon is shutting down")
                 }
                 guard case .idle = self.recordingState, !self.recorder.isRecording else {
-                    return "Recording already in progress"
+                    return .failed("Recording already in progress")
                 }
                 var target: TrackedPID? = nil
                 if let p = req.pid {
                     guard let tracked = self.inspector.processInfo(pid: p)?.tracked else {
-                        return "Target process \(p) does not exist"
+                        return .failed("Target process \(p) does not exist")
                     }
                     target = tracked
                 }
                 let sr = self.activeTap.map { Int($0.format.mSampleRate.rounded()) } ?? 48_000
                 let ch = self.activeTap.map { Int($0.format.mChannelsPerFrame) } ?? 2
-                do {
-                    let gen = try self.recorder.start(path: validPath, sampleRate: sr, channels: ch, target: target)
-                    self.recordingState = .recording(generation: gen)
-                    if let maxSec = req.maxSeconds {
-                        self.armRecordAutoStopLocked(seconds: maxSec, generation: gen)
+                self.recordingState = .starting
+                return .claimed(sampleRate: sr, channels: ch, target: target)
+            }
+
+            let sampleRate: Int
+            let channels: Int
+            let target: TrackedPID?
+            switch claim {
+            case .failed(let msg):
+                reply(SimpleResponse(ok: false, error: msg))
+                return
+            case .claimed(let sr, let ch, let t):
+                sampleRate = sr
+                channels = ch
+                target = t
+            }
+
+            // Execute blocking directory creation and WAV file open outside `queue`
+            // so CoreAudio property listeners are never stalled on filesystem I/O.
+            let startedGen: UInt64
+            do {
+                startedGen = try self.recorder.start(
+                    path: validPath,
+                    sampleRate: sampleRate,
+                    channels: channels,
+                    target: target
+                )
+            } catch {
+                queue.sync {
+                    if case .starting = self.recordingState {
+                        self.recordingState = .idle
                     }
-                    self.syncTap(reason: "record-start")
-                    return nil
-                } catch {
-                    return error.localizedDescription
                 }
+                reply(SimpleResponse(ok: false, error: error.localizedDescription))
+                return
             }
-            if let errMsg {
-                reply(SimpleResponse(ok: false, error: errMsg))
-            } else {
-                reply(SimpleResponse(ok: true, recording: true, path: validPath))
+
+            let abortForShutdown: Bool = queue.sync {
+                if self.isShuttingDownOnQueue {
+                    self.recordingState = .stopping(generation: startedGen)
+                    return true
+                }
+                self.recordingState = .recording(generation: startedGen)
+                if let maxSec = req.maxSeconds {
+                    self.armRecordAutoStopLocked(seconds: maxSec, generation: startedGen)
+                }
+                self.syncTap(reason: "record-start")
+                return false
             }
+
+            if abortForShutdown {
+                _ = self.recorder.stop(expectedGeneration: startedGen)
+                queue.sync {
+                    if case .stopping(let stoppingGen) = self.recordingState, stoppingGen == startedGen {
+                        self.recordingState = .idle
+                    }
+                }
+                reply(SimpleResponse(ok: false, error: "Daemon is shutting down"))
+                return
+            }
+
+            reply(SimpleResponse(ok: true, recording: true, path: validPath))
 
         case "record-stop":
             // Atomically claim the active recording generation on `queue` so a concurrent
